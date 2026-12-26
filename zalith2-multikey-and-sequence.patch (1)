@@ -1,0 +1,369 @@
+diff --git a/LayerController/src/main/java/com/movtery/layer_controller/event/ClickEvent.kt b/LayerController/src/main/java/com/movtery/layer_controller/event/ClickEvent.kt
+index 4f63262..16995c6 100644
+--- a/LayerController/src/main/java/com/movtery/layer_controller/event/ClickEvent.kt
++++ b/LayerController/src/main/java/com/movtery/layer_controller/event/ClickEvent.kt
+@@ -70,7 +70,13 @@ data class ClickEvent(
+          * 点击发送聊天消息
+          */
+         @SerialName("send_text")
+-        SendText;
++        SendText,
++
++        /**
++         * 点击依次触发一组按键（可重复同一按键），格式见 [encodeKeySequence]
++         */
++        @SerialName("key_sequence")
++        KeySequence;
+ 
+         /**
+          * 该点击事件类型是否关于控件层
+@@ -86,8 +92,45 @@ data class ClickEvent(
+      */
+     fun isAboutLayers(): Boolean = type.isAboutLayers()
+ 
++    /** 解析按键序列事件，非序列事件返回 null */
++    fun keySequence(): KeySequence? =
++        if (type == Type.KeySequence) decodeKeySequence(key) else null
++
+     override fun isModified(other: ClickEvent): Boolean {
+         return this.type != other.type ||
+                 this.key != other.key
+     }
+-}
+\ No newline at end of file
++}
++
++/**
++ * 按键组合：最多 [MAX_KEY_COMBO] 个按键，可重复使用同一个按键
++ *
++ * @param together `true` 同时按下/抬起；`false` 按顺序依次点按，每次点按之间间隔 [delayMs] 毫秒
++ */
++data class KeySequence(val delayMs: Long, val keys: List<String>, val together: Boolean = false)
++
++const val DEFAULT_KEY_SEQUENCE_DELAY_MS = 50L
++const val MAX_KEY_COMBO = 4
++
++/** 编码格式："<T|S>:<delayMs>|KEY1,KEY2,KEY1"（T 为同时按下，S 为按顺序） */
++fun encodeKeySequence(
++    keys: List<String>,
++    together: Boolean = false,
++    delayMs: Long = DEFAULT_KEY_SEQUENCE_DELAY_MS
++): String = "${if (together) "T" else "S"}:$delayMs|${keys.joinToString(",")}"
++
++fun decodeKeySequence(value: String): KeySequence? {
++    val delimiter = value.indexOf('|')
++    if (delimiter <= 0) return null
++    var head = value.substring(0, delimiter)
++    var together = false
++    val colon = head.indexOf(':')
++    if (colon >= 0) {
++        together = head.substring(0, colon) == "T"
++        head = head.substring(colon + 1)
++    }
++    val delay = head.toLongOrNull()?.coerceIn(0L, 5000L) ?: return null
++    val keys = value.substring(delimiter + 1).split(',').filter { it.isNotEmpty() }.take(MAX_KEY_COMBO)
++    if (keys.isEmpty()) return null
++    return KeySequence(delay, keys, together)
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
+index 3d0dcf1..87df722 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
+@@ -316,6 +316,20 @@ private class GameViewModel(
+                     onLongScrollDownCancel = { mouseScrollDownEvent.cancel() }
+                 )
+             }
++            ClickEvent.Type.KeySequence -> {
++                val combo = event.keySequence() ?: return
++                if (combo.together) {
++                    //同时按下：按下时全部按下，抬起时全部抬起
++                    val keys = if (pressed) combo.keys.distinct() else combo.keys.distinct().asReversed()
++                    keys.forEach { k ->
++                        lwjglEvent(eventKey = k, isMouse = k.startsWith("GLFW_MOUSE_", false), isPressed = pressed)
++                    }
++                } else if (pressed) {
++                    //按顺序：按下时依次点按，抬起时不处理
++                    runKeySequence(combo)
++                }
++                return
++            }
+             ClickEvent.Type.SendText -> {
+                 //游戏内文本发送事件
+                 if (pressed) {
+@@ -329,6 +343,22 @@ private class GameViewModel(
+         }
+     }
+ 
++    private var keySequenceJob: Job? = null
++
++    /** 依次点按序列中的按键；若上一个序列仍在执行，则忽略本次触发 */
++    private fun runKeySequence(sequence: com.movtery.layer_controller.event.KeySequence) {
++        if (keySequenceJob?.isActive == true) return
++        keySequenceJob = viewModelScope.launch {
++            for (key in sequence.keys) {
++                val isMouse = key.startsWith("GLFW_MOUSE_", false)
++                lwjglEvent(eventKey = key, isMouse = isMouse, isPressed = true)
++                delay(KEY_SEQUENCE_TAP_MS)
++                lwjglEvent(eventKey = key, isMouse = isMouse, isPressed = false)
++                delay(sequence.delayMs)
++            }
++        }
++    }
++
+     fun replaceControlLayout(layoutFile: File) {
+         viewModelScope.launch(Dispatchers.Main) {
+             loadControlLayout(layoutFile)
+@@ -1108,3 +1138,7 @@ private fun MouseControlLayout(
+         )
+     }
+ }
++
++
++/** 序列中每次按键保持按下的时长 */
++private const val KEY_SEQUENCE_TAP_MS = 30L
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/edit_widget/KeyEventEdit.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/edit_widget/KeyEventEdit.kt
+index 2a2c6c5..0c09a73 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/edit_widget/KeyEventEdit.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/edit_widget/KeyEventEdit.kt
+@@ -20,6 +20,7 @@ package com.movtery.zalithlauncher.ui.screens.main.control_editor.edit_widget
+ 
+ import androidx.compose.foundation.gestures.Orientation
+ import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Column
+ import androidx.compose.foundation.layout.PaddingValues
+ import androidx.compose.foundation.layout.Row
+ import androidx.compose.foundation.layout.Spacer
+@@ -31,7 +32,14 @@ import androidx.compose.foundation.lazy.items
+ import androidx.compose.foundation.lazy.rememberLazyListState
+ import androidx.compose.material3.Icon
+ import androidx.compose.material3.IconButton
++import androidx.compose.material3.FilledTonalButton
+ import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedButton
++import androidx.compose.material3.Surface
++import androidx.compose.material3.Switch
++import androidx.compose.material3.Text
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.ui.text.style.TextAlign
+ import androidx.compose.material3.nonInteractiveScrollbar
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.getValue
+@@ -45,7 +53,11 @@ import androidx.compose.ui.res.painterResource
+ import androidx.compose.ui.res.stringResource
+ import androidx.compose.ui.unit.dp
+ import com.movtery.inputmap.keycodes.ControlEventKeyName
++import com.movtery.inputmap.keycodes.ControlEventKeycode
+ import com.movtery.layer_controller.event.ClickEvent
++import com.movtery.layer_controller.event.KeySequence
++import com.movtery.layer_controller.event.MAX_KEY_COMBO
++import com.movtery.layer_controller.event.encodeKeySequence
+ import com.movtery.layer_controller.observable.ObservableClickEventsProvider
+ import com.movtery.zalithlauncher.R
+ import com.movtery.zalithlauncher.ui.components.MarqueeText
+@@ -66,6 +78,22 @@ fun KeyEventEdit(
+     contentColor: Color = onItemColor(),
+ ) {
+     var showKeyboard by remember { mutableStateOf(false) }
++    var editingSlot by remember { mutableStateOf<Int?>(null) }
++    val comboEvent = provider.clickEvents.firstOrNull { it.type == ClickEvent.Type.KeySequence }
++    val combo = comboEvent?.keySequence() ?: KeySequence(50L, emptyList(), false)
++
++    //保存新的按键组合（只允许存在一个组合事件）
++    fun saveCombo(keys: List<String>, together: Boolean) {
++        comboEvent?.let { provider.onRemoveEvent(it) }
++        if (keys.isNotEmpty()) {
++            provider.onAddEvent(
++                ClickEvent(
++                    type = ClickEvent.Type.KeySequence,
++                    key = encodeKeySequence(keys.take(MAX_KEY_COMBO), together)
++                )
++            )
++        }
++    }
+     val scrollState = rememberLazyListState()
+ 
+     LazyColumn(
+@@ -91,6 +119,29 @@ fun KeyEventEdit(
+                 showArrow = false
+             )
+             Spacer(modifier = Modifier.height(8.dp))
++            Spacer(modifier = Modifier.height(8.dp))
++        }
++
++        run {
++            item {
++                KeyComboPanel(
++                    modifier = Modifier.fillMaxWidth(),
++                    combo = combo,
++                    onSlotClick = { editingSlot = it },
++                    onClearSlot = { index ->
++                        saveCombo(combo.keys.filterIndexed { i, _ -> i != index }, combo.together)
++                    },
++                    onAddKey = { key ->
++                        if (combo.keys.size < MAX_KEY_COMBO) saveCombo(combo.keys + key, combo.together)
++                    },
++                    onTogetherChange = { saveCombo(combo.keys, it) },
++                    onClearAll = {
++                        saveCombo(emptyList(), combo.together)
++                    },
++                    color = containerColor,
++                    contentColor = contentColor,
++                )
++            }
+         }
+ 
+         items(
+@@ -121,6 +172,136 @@ fun KeyEventEdit(
+             }
+         )
+     }
++
++    editingSlot?.let { slot ->
++        Keyboard(
++            onDismissRequest = {
++                editingSlot = null
++            },
++            isTapMode = true,
++            onTap = { selectedKey ->
++                val keys = combo.keys.toMutableList()
++                if (slot < keys.size) keys[slot] = selectedKey else keys.add(selectedKey)
++                saveCombo(keys, combo.together)
++                editingSlot = null
++            }
++        )
++    }
++}
++
++/**
++ * 按键组合面板：4 个按键槽（Unknown + Unknown + ...），可点击选择按键，
++ * 同一个按键可以重复使用；下方可以快速添加鼠标左键/中键/右键
++ */
++@Composable
++private fun KeyComboPanel(
++    modifier: Modifier = Modifier,
++    combo: KeySequence,
++    onSlotClick: (Int) -> Unit,
++    onClearSlot: (Int) -> Unit,
++    onAddKey: (String) -> Unit,
++    onTogetherChange: (Boolean) -> Unit,
++    onClearAll: () -> Unit,
++    color: Color,
++    contentColor: Color,
++) {
++    val unknown = stringResource(R.string.control_editor_edit_event_key_combo_unknown)
++
++    @Composable
++    fun Slot(index: Int, modifier: Modifier = Modifier) {
++        val key = combo.keys.getOrNull(index)
++        val label = key?.let { ControlEventKeyName.getNameByKey(it) ?: it } ?: unknown
++        OutlinedButton(
++            modifier = modifier,
++            onClick = { onSlotClick(index) }
++        ) {
++            Text(text = label, maxLines = 1, textAlign = TextAlign.Center)
++        }
++    }
++
++    @Composable
++    fun Plus() {
++        Text(text = "+", style = MaterialTheme.typography.titleMedium)
++    }
++
++    Surface(
++        modifier = modifier,
++        shape = RoundedCornerShape(16.dp),
++        color = color,
++        contentColor = contentColor,
++    ) {
++        Column(
++            modifier = Modifier.padding(12.dp),
++            verticalArrangement = Arrangement.spacedBy(8.dp),
++            horizontalAlignment = Alignment.CenterHorizontally
++        ) {
++            Row(
++                horizontalArrangement = Arrangement.spacedBy(8.dp),
++                verticalAlignment = Alignment.CenterVertically
++            ) {
++                Slot(0, Modifier.weight(1f))
++                Plus()
++                Slot(1, Modifier.weight(1f))
++            }
++            Row(
++                horizontalArrangement = Arrangement.spacedBy(8.dp),
++                verticalAlignment = Alignment.CenterVertically
++            ) {
++                Plus()
++                Slot(2, Modifier.weight(1f))
++                Plus()
++                Slot(3, Modifier.weight(1f))
++            }
++
++            Row(
++                modifier = Modifier.fillMaxWidth(),
++                horizontalArrangement = Arrangement.spacedBy(8.dp)
++            ) {
++                FilledTonalButton(
++                    modifier = Modifier.weight(1f),
++                    onClick = { onAddKey(ControlEventKeycode.GLFW_MOUSE_BUTTON_LEFT) }
++                ) { Text(stringResource(R.string.game_button_mouse_left), maxLines = 1) }
++                FilledTonalButton(
++                    modifier = Modifier.weight(1f),
++                    onClick = { onAddKey(ControlEventKeycode.GLFW_MOUSE_BUTTON_MIDDLE) }
++                ) { Text(stringResource(R.string.control_editor_edit_event_key_combo_middle), maxLines = 1) }
++                FilledTonalButton(
++                    modifier = Modifier.weight(1f),
++                    onClick = { onAddKey(ControlEventKeycode.GLFW_MOUSE_BUTTON_RIGHT) }
++                ) { Text(stringResource(R.string.game_button_mouse_right), maxLines = 1) }
++            }
++
++            Row(
++                modifier = Modifier.fillMaxWidth(),
++                verticalAlignment = Alignment.CenterVertically
++            ) {
++                Text(
++                    modifier = Modifier.weight(1f),
++                    text = stringResource(
++                        if (combo.together) R.string.control_editor_edit_event_key_combo_together
++                        else R.string.control_editor_edit_event_key_combo_in_order
++                    ),
++                    style = MaterialTheme.typography.bodyMedium
++                )
++                Switch(checked = combo.together, onCheckedChange = onTogetherChange)
++            }
++
++            Row(
++                modifier = Modifier.fillMaxWidth(),
++                horizontalArrangement = Arrangement.spacedBy(8.dp)
++            ) {
++                OutlinedButton(
++                    modifier = Modifier.weight(1f),
++                    enabled = combo.keys.isNotEmpty(),
++                    onClick = { onClearSlot(combo.keys.lastIndex) }
++                ) { Text(stringResource(R.string.control_editor_edit_event_key_combo_remove_last), maxLines = 1) }
++                OutlinedButton(
++                    modifier = Modifier.weight(1f),
++                    onClick = onClearAll
++                ) { Text(stringResource(R.string.control_editor_edit_event_key_combo_clear), maxLines = 1) }
++            }
++        }
++    }
+ }
+ 
+ @Composable
+diff --git a/ZalithLauncher/src/main/res/values/strings.xml b/ZalithLauncher/src/main/res/values/strings.xml
+index 38783dd..6a8fb25 100644
+--- a/ZalithLauncher/src/main/res/values/strings.xml
++++ b/ZalithLauncher/src/main/res/values/strings.xml
+@@ -2586,6 +2586,12 @@
+     <!-- Item in the events tab that opens the keyboard to add a new trigger -->
+     <string name="control_editor_edit_event_key_new">Add New Trigger Key Value</string>
+     <!-- List entry of a keyboard trigger in the event editor; %s is the trigger name -->
++    <string name="control_editor_edit_event_key_combo_unknown">Unknown</string>
++    <string name="control_editor_edit_event_key_combo_middle">Middle Click</string>
++    <string name="control_editor_edit_event_key_combo_together">Mode: press all together</string>
++    <string name="control_editor_edit_event_key_combo_in_order">Mode: press one by one, in order</string>
++    <string name="control_editor_edit_event_key_combo_remove_last">Remove Last</string>
++    <string name="control_editor_edit_event_key_combo_clear">Clear All</string>
+     <string name="control_editor_edit_event_key_value">Trigger Key Value: %s</string>
+     <!-- Switch in the basic events tab, the control triggers on swipe -->
+     <string name="control_editor_edit_event_swipple">Swipe Trigger</string>
